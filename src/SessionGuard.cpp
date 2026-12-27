@@ -20,31 +20,30 @@ using std::wstring;
 namespace {
 constexpr UINT TICK_MS = 1000;
 constexpr ULONGLONG SETTLE_MS = 1500;          // wait for a burst of tab changes to finish
-constexpr int RESTORE_SLOTS = 20;
-constexpr size_t KEEP_NEWEST = 40, KEEP_DAYS = 30, KEEP_WITH_TABS = 5;
+constexpr int RESTORE_SLOTS = 20, FOLDER_SLOTS = 100;   // menu entries; the number of folders itself has no limit
 constexpr UINT WM_JOBDONE = WM_APP + 1;
 const wchar_t* TITLE = L"Session Guard";
 
 struct Root { wstring dir; bool ok = false; bool tried = false; };
 struct Note { wstring name; ULONGLONG size; FILETIME time; };
-struct Job { string session, config; vector<Note> notes; vector<wstring> roots; vector<bool> ok; wstring live; };
+struct Job { string session, config; vector<Note> notes; vector<wstring> roots; vector<bool> ok; wstring live; size_t limit; };
 struct Copy { wstring dir, name; int tabs, notes; };
 
 HINSTANCE hInst;
 NppData npp;
 HWND hWnd;                                     // hidden window: timer and worker results
-wstring settingsDir, iniPath;
+wstring settingsDir, configDir, jsonPath;
 vector<Root> roots;
-int minutes = 5;
-bool ready, shuttingDown, busy, started, passive, sessionOff, configBad;
+int minutes = 5, maxCopies = 100;
+bool ready, shuttingDown, busy, started, passive, sessionOff, configBad, jsonBad;
 bool tabsChanged, backupSoon, jobRunning;
 ULONGLONG changeAt, nextFull;
-FILETIME seenSession, seenConfig;
+FILETIME seenSession, seenConfig, seenJson;
 wstring lastGood;                              // time of the last fully or partly successful backup
 int lastTabs, lastNotes;
 HANDLE worker, mutexHandle;
 HMENU barMenu, restoreMenu;
-int restoreBase;
+int commandBase;                               // RESTORE_SLOTS ids, then FOLDER_SLOTS ids
 vector<Copy> shown;
 struct { bool active, tabs, config; wstring dir; } pending;
 
@@ -136,13 +135,22 @@ string attr(const string& e, const string& name) {
     return e.substr(a, e.find('"', a) - a);
 }
 bool untitled(const string& name) { return name.find('\\') == string::npos && name.find('/') == string::npos; }
-wstring decode(string s) {
-    const char* m[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
-    for (auto& r : m) for (size_t p = 0; (p = s.find(r[0], p)) != string::npos; p++) s.replace(p, strlen(r[0]), r[1]);
+wstring fromUtf8(const string& s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
     wstring w(n, 0);
     MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
     return w;
+}
+string toUtf8(const wstring& w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+wstring decode(string s) {
+    const char* m[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
+    for (auto& r : m) for (size_t p = 0; (p = s.find(r[0], p)) != string::npos; p++) s.replace(p, strlen(r[0]), r[1]);
+    return fromUtf8(s);
 }
 // The restored tabs, plus anything open now that is not among them.
 string mergeSessions(string good, const string& current) {
@@ -195,20 +203,21 @@ void removeCopy(const wstring& dir) {           // only the files this plugin wr
     for (auto f : {L"\\session.xml", L"\\config.xml", L"\\info.txt"}) DeleteFileW((dir + f).c_str());
     RemoveDirectoryW(dir.c_str());
 }
-void prune(const wstring& root) {
-    size_t i = 0, withTabs = 0;
-    std::set<wstring> days;
-    for (auto& c : listCopies(root)) {
-        bool keep = i++ < KEEP_NEWEST;
-        if (c.tabs > 0 && withTabs++ < KEEP_WITH_TABS) keep = true;
-        if (days.size() < KEEP_DAYS && days.insert(c.name.substr(0, 8)).second) keep = true;
-        if (!keep) removeCopy(c.dir);
-    }
+// Keep the newest copies up to the limit. If none of those has any tabs, the newest one that does takes the last place.
+void prune(const wstring& root, size_t limit) {
+    auto v = listCopies(root);
+    if (v.size() <= limit) return;
+    auto hasTabs = [](const Copy& c) { return c.tabs > 0; };
+    auto first = std::find_if(v.begin(), v.end(), hasTabs);
+    if (first != v.end() && size_t(first - v.begin()) >= limit) std::rotate(v.begin() + limit - 1, first, first + 1);
+    for (size_t i = limit; i < v.size(); i++) removeCopy(v[i].dir);
 }
+// What counts as a change: tabs, unsaved notes and settings. Not scrolling or moving the cursor.
 string signature(const Job& j) {
     unsigned long long h = 1469598103934665603ULL;
     auto add = [&](const void* p, size_t n) { for (size_t i = 0; i < n; i++) h = (h ^ ((const unsigned char*)p)[i]) * 1099511628211ULL; };
-    add(j.session.data(), j.session.size());
+    for (auto& e : fileElements(j.session))
+        for (auto a : {"filename", "backupFilePath", "tabPinned", "tabColourId"}) { string v = attr(e, a) + "|"; add(v.data(), v.size()); }
     add("|", 1);
     add(j.config.data(), j.config.size());
     for (auto& n : j.notes) { add(n.name.data(), n.name.size() * 2); add(&n.size, 8); add(&n.time, 8); }
@@ -217,10 +226,13 @@ string signature(const Job& j) {
     return b;
 }
 bool saveCopy(const Job& j, const wstring& root) {
-    if (!makeDirs(root)) return false;
+    if (PathIsRelativeW(root.c_str()) || !makeDirs(root)) return false;
     auto old = listCopies(root);
     string sig = signature(j), info;
-    if (!old.empty() && readFile(old[0].dir + L"\\info.txt", info) && info.find("id=" + sig) != string::npos) return true;  // nothing new
+    if (!old.empty() && readFile(old[0].dir + L"\\info.txt", info) && info.find("id=" + sig) != string::npos) {   // nothing new
+        prune(root, j.limit);
+        return true;
+    }
     if (GetFileAttributesW((root + L"\\README.txt").c_str()) == INVALID_FILE_ATTRIBUTES)
         writeDurable(root + L"\\README.txt", "Copies of Notepad++ tabs, unsaved notes and settings, made by the Session Guard plugin.\r\n"
                                              "In Notepad++, use the Session Guard menu to restore one. The \"notes\" folders hold unsaved text.\r\n");
@@ -252,7 +264,7 @@ bool saveCopy(const Job& j, const wstring& root) {
     string text = "tabs=" + std::to_string(fileElements(j.session).size()) + " notes=" + std::to_string(j.notes.size()) + "\r\nid=" + sig + "\r\n";
     ok = ok && writeDurable(tmp + L"\\info.txt", text) && MoveFileExW(tmp.c_str(), dir.c_str(), MOVEFILE_WRITE_THROUGH);
     if (!ok) { removeCopy(tmp); return false; }
-    prune(root);
+    prune(root, j.limit);
     return true;
 }
 void runJob(Job& j) { for (auto& r : j.roots) j.ok.push_back(saveCopy(j, r)); }
@@ -260,6 +272,7 @@ void runJob(Job& j) { for (auto& r : j.roots) j.ok.push_back(saveCopy(j, r)); }
 // Reads the current state. Refuses to treat a blank or damaged file as something worth copying.
 bool makeJob(Job& j) {
     j.live = settingsDir;
+    j.limit = size_t(maxCopies);
     for (auto& r : roots) j.roots.push_back(r.dir);
     if (!readFile(settingsDir + L"\\session.xml", j.session) || !validSession(j.session)) return false;
     if (!readFile(settingsDir + L"\\config.xml", j.config) || !validConfig(j.config)) {
@@ -277,7 +290,6 @@ void addNotes(Job& j) {
 }
 
 // ---------- what the user sees ----------
-wstring driveLabel(const wstring& dir) { return dir.size() > 1 && dir[1] == L':' ? wstring(1, towupper(dir[0])) : L"network"; }
 enum class Mood { neutral, good, bad } mood;     // colour of the menu bar text
 wstring statusText() {
     mood = Mood::neutral;
@@ -286,7 +298,11 @@ wstring statusText() {
     wstring marks;
     for (auto& r : roots) if (r.tried) {
         tried++; good += r.ok;
-        marks += (marks.empty() ? L" \u00B7 " : L"  ") + driveLabel(r.dir) + (r.ok ? L" \u2713" : L" \u2717");
+        marks += (marks.empty() ? L" \u00B7 " : L"") + wstring(r.ok ? L"\u2713" : L"\u2717");
+    }
+    if (jsonBad || roots.empty()) {
+        mood = Mood::bad;
+        return jsonBad ? L"\u26A0 Session Guard settings have a mistake" : L"\u26A0 NOT PROTECTED \u00B7 no backup folders set";
     }
     if (tried || sessionOff) mood = good == tried && !sessionOff ? Mood::good : Mood::bad;
     if (sessionOff) return L"\u26A0 NOT PROTECTED \u00B7 Notepad++ is not saving tabs";
@@ -347,7 +363,10 @@ int ask(const wstring& text, UINT flags) {
 // ---------- backing up ----------
 void finish(Job& j) {
     bool any = false;
-    for (size_t i = 0; i < roots.size() && i < j.ok.size(); i++) { roots[i].tried = true; roots[i].ok = j.ok[i]; any |= j.ok[i]; }
+    for (size_t i = 0; i < j.ok.size(); i++) {
+        any |= j.ok[i];
+        for (auto& r : roots) if (r.dir == j.roots[i]) { r.tried = true; r.ok = j.ok[i]; }     // the list may have changed meanwhile
+    }
     if (any) {
         SYSTEMTIME t;
         GetLocalTime(&t);
@@ -474,9 +493,30 @@ void restoreChosen(size_t i) {
                 L"Yes:  tabs and settings (such as dark mode)\nNo:  tabs only", MB_YESNOCANCEL | MB_ICONQUESTION);
     if (r != IDCANCEL) beginRestore(shown[i], true, r == IDYES);
 }
-void openFolder() { if (!roots.empty()) { makeDirs(roots[0].dir); ShellExecuteW(npp.npp, L"open", roots[0].dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); } }
+void openFolder(size_t i) {
+    if (i >= roots.size()) return;
+    if (!isDir(roots[i].dir)) ask(L"This folder can't be opened:\n\n" + roots[i].dir, MB_ICONWARNING);
+    else ShellExecuteW(npp.npp, L"open", roots[i].dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+HMENU folderMenu() {
+    HMENU m = CreatePopupMenu();
+    for (size_t i = 0; i < roots.size() && i < size_t(FOLDER_SLOTS); i++) {
+        wstring text = (!roots[i].tried ? L"     " : roots[i].ok ? L"\u2713  " : L"\u2717  ") + roots[i].dir;
+        for (size_t p = 0; (p = text.find(L'&', p)) != wstring::npos; p += 2) text.insert(p, 1, L'&');
+        AppendMenuW(m, MF_STRING, commandBase + RESTORE_SLOTS + i, text.c_str());
+    }
+    return m;
+}
+void chooseFolder() {                           // from the Plugins menu: the same list, at the mouse
+    HMENU m = folderMenu();
+    POINT at;
+    GetCursorPos(&at);
+    TrackPopupMenu(m, 0, at.x, at.y, 0, npp.npp, nullptr);
+    DestroyMenu(m);
+}
+void editSettings() { SendMessageW(npp.npp, NPPM_DOOPEN, 0, LPARAM(jsonPath.c_str())); }
 
-FuncItem items[] = {{L"Back up now", backupNow, 0, false, nullptr}, {L"Open backup folder", openFolder, 0, false, nullptr}};
+FuncItem items[] = {{L"Back up now", backupNow, 0, false, nullptr}, {L"Open a backup folder...", chooseFolder, 0, false, nullptr}, {L"Settings", editSettings, 0, false, nullptr}};
 
 void fillMenu() {
     while (GetMenuItemCount(barMenu) > 0) DeleteMenu(barMenu, 0, MF_BYPOSITION);
@@ -484,14 +524,80 @@ void fillMenu() {
     shown = allCopies();
     shown.erase(std::remove_if(shown.begin(), shown.end(), [](const Copy& c) { return c.tabs < 1; }), shown.end());
     if (shown.size() > size_t(RESTORE_SLOTS)) shown.resize(RESTORE_SLOTS);
-    for (size_t i = 0; i < shown.size(); i++) AppendMenuW(restoreMenu, MF_STRING, restoreBase + i, pretty(shown[i]).c_str());
-    if (!lastGood.empty())
+    for (size_t i = 0; i < shown.size(); i++) AppendMenuW(restoreMenu, MF_STRING, commandBase + i, pretty(shown[i]).c_str());
+    if (!lastGood.empty()) {
         AppendMenuW(barMenu, MF_STRING | MF_GRAYED, 0, (L"Last backup " + lastGood + L":  " + std::to_wstring(lastTabs) + L" tabs,  " + std::to_wstring(lastNotes) + L" unsaved notes").c_str());
-    for (auto& r : roots) AppendMenuW(barMenu, MF_STRING | MF_GRAYED, 0, ((r.ok ? L"\u2713  " : L"\u2717  ") + r.dir).c_str());
-    AppendMenuW(barMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(barMenu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(barMenu, MF_STRING | (passive ? MF_GRAYED : 0), items[0].cmdID, items[0].name);
-    AppendMenuW(barMenu, MF_POPUP | (shown.empty() || passive || !restoreBase ? MF_GRAYED : 0), UINT_PTR(restoreMenu), L"Restore an earlier copy");
-    AppendMenuW(barMenu, MF_STRING, items[1].cmdID, items[1].name);
+    AppendMenuW(barMenu, MF_POPUP | (shown.empty() || passive || !commandBase ? MF_GRAYED : 0), UINT_PTR(restoreMenu), L"Restore an earlier copy");
+    AppendMenuW(barMenu, MF_POPUP | (roots.empty() || !commandBase ? MF_GRAYED : 0), UINT_PTR(folderMenu()), L"Open a backup folder");
+    AppendMenuW(barMenu, MF_STRING, items[2].cmdID, items[2].name);
+}
+
+// ---------- settings (SessionGuard.json) ----------
+struct Settings { vector<wstring> folders; int maxCopies = 100, minutes = 5; };
+// Reads { "name": ["text", ...] or number, ... }. Forgiving about what people really type: single backslashes
+// in paths ("D:\new"), trailing commas, and // comments.
+struct Reader {
+    const string& s;
+    size_t i = 0;
+    void space() {
+        for (;;) {
+            while (i < s.size() && isspace((unsigned char)s[i])) i++;
+            if (s.compare(i, 2, "//")) return;
+            while (i < s.size() && s[i] != '\n') i++;
+        }
+    }
+    bool take(char c) { space(); if (i < s.size() && s[i] == c) { i++; return true; } return false; }
+    bool text(string& out) {
+        out.clear();
+        if (!take('"')) return false;
+        for (; i < s.size() && s[i] != '\n'; i++) {
+            if (s[i] == '"') { i++; return true; }
+            if (s[i] == '\\' && i + 1 < s.size() && strchr("\\\"/", s[i + 1])) i++;     // any other backslash is part of the path
+            out += s[i];
+        }
+        return false;
+    }
+    bool number(int& out) {
+        space();
+        size_t a = i;
+        while (i < s.size() && isdigit((unsigned char)s[i])) i++;
+        if (i == a || i - a > 6) return false;
+        out = atoi(s.substr(a, i - a).c_str());
+        return true;
+    }
+    bool read(Settings& c) {
+        if (!s.compare(0, 3, "\xEF\xBB\xBF")) i = 3;
+        if (!take('{')) return false;
+        while (!take('}')) {
+            string name, item;
+            if (!text(name) || !take(':')) return false;
+            if (name == "folders") {
+                if (!take('[')) return false;
+                while (!take(']')) {
+                    if (!text(item)) return false;
+                    c.folders.push_back(fromUtf8(item));
+                    if (!take(',')) { if (!take(']')) return false; break; }
+                }
+            } else if (name == "maxCopies") { if (!number(c.maxCopies)) return false; }
+            else if (name == "everyMinutes") { if (!number(c.minutes)) return false; }
+            else return false;                  // a misspelt name should be noticed, not ignored
+            if (!take(',')) { if (!take('}')) return false; break; }
+        }
+        space();
+        return i == s.size();
+    }
+};
+wstring tidyFolder(wstring p) {
+    wchar_t b[4096];
+    if (DWORD n = ExpandEnvironmentStringsW(p.c_str(), b, 4096)) if (n <= 4096) p = b;
+    std::replace(p.begin(), p.end(), L'/', L'\\');
+    if (p.size() > 1 && p[0] == L'\\' && p[1] != L'\\') p.insert(0, 1, L'\\');               // "\\server" typed without doubling
+    while (p.size() > 1 && p.back() == L'\\') p.pop_back();
+    if (p.size() == 2 && p[1] == L':') p += L"\\NppSessionGuard";                          // a bare drive: do not fill its root
+    return p;
 }
 
 // ---------- setup ----------
@@ -521,29 +627,57 @@ wstring secondDrive(wchar_t first) {            // an internal drive on a differ
     }
     return L"";
 }
+vector<wstring> defaultFolders() {
+    vector<wstring> v{configDir + L"\\SessionGuard"};
+    wstring two = secondDrive(configDir[0]);
+    if (!two.empty()) v.push_back(two);
+    return v;
+}
+void loadSettings() {
+    string text;
+    if (GetFileAttributesW(jsonPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        for (auto& f : defaultFolders()) {
+            string p = toUtf8(f);
+            for (size_t k = 0; (k = p.find('\\', k)) != string::npos; k += 2) p.insert(k, 1, '\\');
+            text += (text.empty() ? "" : ",\r\n") + ("        \"" + p + "\"");
+        }
+        writeDurable(jsonPath, "{\r\n    \"folders\": [\r\n" + text + "\r\n    ],\r\n    \"maxCopies\": 100,\r\n    \"everyMinutes\": 5\r\n}\r\n");
+    }
+    seenJson = writeTime(jsonPath);
+    Settings c;
+    jsonBad = !readFile(jsonPath, text) || !Reader{text}.read(c);
+    if (jsonBad) {                              // keep backing up to the folders already in use, or the usual ones
+        if (!roots.empty()) return;
+        c = Settings();
+        c.folders = defaultFolders();
+    }
+    maxCopies = std::max(2, c.maxCopies);
+    minutes = std::max(1, c.minutes);
+    vector<Root> now;
+    for (auto& f : c.folders) {
+        Root r;
+        r.dir = tidyFolder(f);
+        if (r.dir.empty() || std::any_of(now.begin(), now.end(), [&](const Root& o) { return !lstrcmpiW(o.dir.c_str(), r.dir.c_str()); })) continue;
+        now.push_back(r);
+    }
+    roots = now;
+}
 void setup() {
     wchar_t buf[2048] = L"";
     SendMessageW(npp.npp, NPPM_GETPLUGINSCONFIGDIR, 2048, LPARAM(buf));
-    wstring conf = buf;
+    configDir = buf;
     buf[0] = 0;
     SendMessageW(npp.npp, NPPM_GETNPPSETTINGSDIRPATH, 2048, LPARAM(buf));   // unknown to old versions: buf stays empty
     settingsDir = buf;
-    if (settingsDir.empty()) settingsDir = conf.substr(0, conf.find_last_of(L'\\', conf.find_last_of(L'\\') - 1));
+    if (settingsDir.empty()) settingsDir = configDir.substr(0, configDir.find_last_of(L'\\', configDir.find_last_of(L'\\') - 1));
     while (!settingsDir.empty() && settingsDir.back() == L'\\') settingsDir.pop_back();
-
-    makeDirs(conf);
-    iniPath = conf + L"\\SessionGuard.ini";
-    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        wstring one = conf + L"\\SessionGuard", two = secondDrive(conf[0]);
-        wstring t = L"\uFEFF; Session Guard settings. Restart Notepad++ after a change.\r\n; Folder1 to Folder9: where copies are kept.\r\n[Backup]\r\nMinutes=5\r\nFolder1=" + one + L"\r\n";
-        if (!two.empty()) t += L"Folder2=" + two + L"\r\n";
-        writeDurable(iniPath, string(reinterpret_cast<const char*>(t.data()), t.size() * 2));
-    }
-    minutes = std::max(1, int(GetPrivateProfileIntW(L"Backup", L"Minutes", 5, iniPath.c_str())));
-    for (int i = 1; i <= 9; i++) {
-        GetPrivateProfileStringW(L"Backup", (L"Folder" + std::to_wstring(i)).c_str(), L"", buf, 2048, iniPath.c_str());
-        if (buf[0]) roots.push_back({buf});
-    }
+    makeDirs(configDir);
+    // A SessionGuard.json beside the DLL wins. That folder usually needs admin rights, so the default one lives with the user's settings.
+    GetModuleFileNameW(hInst, buf, 2048);
+    jsonPath = buf;
+    jsonPath = jsonPath.substr(0, jsonPath.find_last_of(L'\\')) + L"\\SessionGuard.json";
+    if (GetFileAttributesW(jsonPath.c_str()) == INVALID_FILE_ATTRIBUTES) jsonPath = configDir + L"\\SessionGuard.json";
+    loadSettings();
     // Only one window may own the tab list, as in Notepad++ itself.
     wstring m = L"Local\\NppSessionGuard-" + settingsDir;
     for (size_t i = 6; i < m.size(); i++) m[i] = m[i] == L'\\' ? L'/' : towlower(m[i]);
@@ -563,6 +697,8 @@ void tick() {
         if (!pending.active) backupNow();
         return;
     }
+    FILETIME json = writeTime(jsonPath);
+    if (CompareFileTime(&json, &seenJson)) { loadSettings(); nextFull = 0; }       // edited: use it straight away
     FILETIME s = writeTime(settingsDir + L"\\session.xml"), c = writeTime(settingsDir + L"\\config.xml");
     if (CompareFileTime(&s, &seenSession) || CompareFileTime(&c, &seenConfig)) {   // Notepad++ just wrote one
         flushSettings();
@@ -608,7 +744,11 @@ LRESULT CALLBACK nppProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_
         return done;
     }
     if (m == WM_INITMENUPOPUP && HMENU(w) == barMenu) { fillMenu(); return 0; }
-    if (m == WM_COMMAND && restoreBase && LOWORD(w) >= restoreBase && LOWORD(w) < restoreBase + RESTORE_SLOTS) { restoreChosen(LOWORD(w) - restoreBase); return 0; }
+    if (m == WM_COMMAND && commandBase && LOWORD(w) >= commandBase && LOWORD(w) < commandBase + RESTORE_SLOTS + FOLDER_SLOTS) {
+        int i = LOWORD(w) - commandBase;
+        if (i < RESTORE_SLOTS) restoreChosen(i); else openFolder(i - RESTORE_SLOTS);
+        return 0;
+    }
     if (m == WM_DESTROY) {
         lastChance();
         RemoveWindowSubclass(h, nppProc, id);
@@ -623,7 +763,7 @@ void onReady() {
     wc.lpszClassName = L"NppSessionGuard";
     RegisterClassW(&wc);
     hWnd = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
-    if (!SendMessageW(npp.npp, NPPM_ALLOCATECMDID, RESTORE_SLOTS, LPARAM(&restoreBase))) restoreBase = 0;
+    if (!SendMessageW(npp.npp, NPPM_ALLOCATECMDID, RESTORE_SLOTS + FOLDER_SLOTS, LPARAM(&commandBase))) commandBase = 0;
     barMenu = CreatePopupMenu();
     AppendMenuW(barMenu, MF_STRING | MF_GRAYED, 0, L"\u2026");
     SetWindowSubclass(npp.npp, nppProc, 1, 0);

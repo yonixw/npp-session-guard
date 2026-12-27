@@ -12,6 +12,7 @@ struct SCNotification { NMHDR nmhdr; /* more fields follow, unused here */ };
 #define NPPM_GETMENUHANDLE (NPPMSG + 25)
 #define NPPMAINMENU 1
 #define NPPM_GETPLUGINSCONFIGDIR (NPPMSG + 46)
+#define NPPM_DOOPEN (NPPMSG + 77)
 #define NPPM_ALLOCATECMDID (NPPMSG + 81)
 #define NPPM_GETNPPSETTINGSDIRPATH (NPPMSG + 119)
 // Internal message Notepad++'s own autosave uses to write session.xml.
