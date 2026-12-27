@@ -1,12 +1,11 @@
 # Runs the plugin inside a throwaway copy of Notepad++ and simulates crashes.
 # Usage: pwsh tests/test.ps1 -Npp <folder containing notepad++.exe> -Dll <SessionGuard.dll> -Work <scratch folder>
-param([Parameter(Mandatory)]$Npp, [Parameter(Mandatory)]$Dll, [Parameter(Mandatory)]$Work, [ValidateSet(0, 1, 2)][int]$Part = 0)   # part 1: crashes, part 2: settings and colours, 0: both
+param([Parameter(Mandatory)]$Npp, [Parameter(Mandatory)]$Dll, [Parameter(Mandatory)]$Work, [ValidateSet(0, 1, 2, 3)][int]$Part = 0)   # part 1: crashes, 2: settings and colours, 3: tab changes and About, 0: all
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
 public class U {
   delegate bool P(IntPtr h, IntPtr l);
-  [StructLayout(LayoutKind.Sequential)] struct CDS { public IntPtr d; public int n; public IntPtr p; }
   [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, P p, IntPtr l);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
@@ -14,7 +13,6 @@ public class U {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, ref CDS l, uint f, uint t, out IntPtr r);
   [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr h);
   [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr h);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetMenuString(IntPtr h, uint i, StringBuilder s, int n, uint f);
@@ -29,7 +27,30 @@ public class U {
   static string Str(IntPtr m, int i) { var s = new StringBuilder(500); GetMenuString(m,(uint)i,s,500,0x400); return s.ToString(); }
   public static bool HasPlugin(IntPtr w, string name) { IntPtr bar = GetMenu(w); for (int i=0;i<GetMenuItemCount(bar);i++) { IntPtr m = GetSubMenu(bar,i); for (int k=0;m!=IntPtr.Zero && k<GetMenuItemCount(m);k++) if (Str(m,k)==name) return true; } return false; }
   public static string[] FolderMenu(IntPtr w) { var r = new List<string>(); IntPtr bar = GetMenu(w); for (int i=0;i<GetMenuItemCount(bar);i++) { if (!Str(bar,i).ToLower().Contains("protect")) continue; IntPtr m = GetSubMenu(bar,i); SendMessage(w,0x117,m,IntPtr.Zero); for (int k=0;k<GetMenuItemCount(m);k++) if (Str(m,k)=="Open a backup folder") { IntPtr f = GetSubMenu(m,k); for (int j=0;j<GetMenuItemCount(f);j++) r.Add(Str(f,j)); } } return r.ToArray(); }
-  public static void Open(IntPtr w, string file) { string q="\""+file+"\""; var c = new CDS{ d=(IntPtr)2, n=(q.Length+1)*2, p=Marshal.StringToHGlobalUni(q) }; IntPtr r; SendMessageTimeout(w,0x4A,IntPtr.Zero,ref c,2,5000,out r); Marshal.FreeHGlobal(c.p); }
+  [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr h, int i);
+  public static int Command(IntPtr w, string like) { IntPtr bar = GetMenu(w); for (int i=0;i<GetMenuItemCount(bar);i++) { IntPtr m = GetSubMenu(bar,i); for (int k=0;m!=IntPtr.Zero && k<GetMenuItemCount(m);k++) { if (Str(m,k)!="XW SessionGuard") continue; IntPtr f = GetSubMenu(m,k); for (int j=0;j<GetMenuItemCount(f);j++) if (Str(f,j).Contains(like)) return (int)GetMenuItemID(f,j); } } return 0; }
+  public static IntPtr Child(IntPtr w, string cls) { IntPtr f = IntPtr.Zero; EnumChildWindows(w,(h,l)=>{ var b = new StringBuilder(99); GetClassName(h,b,99); if (f==IntPtr.Zero && IsWindowVisible(h) && b.ToString()==cls) f=h; return true; }, IntPtr.Zero); return f; }
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] k);
+  [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] k);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool i, uint p);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr a, IntPtr n, uint t, uint f);
+  [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr p, IntPtr a, IntPtr n, uint t);
+  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr a, out R r, IntPtr n, IntPtr got);
+  static R TabRect(IntPtr t, uint pid, int i) { R r = new R(); IntPtr h = OpenProcess(0x38,false,pid), a = VirtualAllocEx(h,IntPtr.Zero,(IntPtr)16,0x3000,4); if (a!=IntPtr.Zero) { if (SendMessage(t,0x130A,(IntPtr)i,a)!=IntPtr.Zero) ReadProcessMemory(h,a,out r,(IntPtr)16,IntPtr.Zero); VirtualFreeEx(h,a,IntPtr.Zero,0x8000); } CloseHandle(h); return r; }
+  // Drags the first tab onto the second with messages, so the real mouse is not moved. It must end on a tab: when dropped anywhere
+  // else, Notepad++ looks at the real mouse position and may hand the file to another window. Notepad++ also checks that the
+  // button is held, which real input can reset, so this returns whether the tab moved.
+  public static bool DragTab(IntPtr w) { IntPtr t = Child(w,"SysTabControl32"); uint p, me = GetCurrentThreadId(), it = GetWindowThreadProcessId(t, out p);
+    R a = TabRect(t,p,0), b = TabRect(t,p,1); if (a.r<=a.l || b.r<=b.l) return false;
+    int y = (a.t+a.b)/2<<16, x = a.l+12, end = (b.l+b.r)/2; AttachThreadInput(me,it,true); var k = new byte[256]; GetKeyboardState(k); k[1]=0x80; SetKeyboardState(k);
+    SendMessage(t,0x201,(IntPtr)1,(IntPtr)(y|x)); for (; x<end; x+=6) { k[1]=0x80; SetKeyboardState(k); SendMessage(t,0x200,(IntPtr)1,(IntPtr)(y|x)); }
+    SendMessage(t,0x200,(IntPtr)1,(IntPtr)(y|end)); k[1]=0; SetKeyboardState(k); SendMessage(t,0x202,IntPtr.Zero,(IntPtr)(y|end)); AttachThreadInput(me,it,false); return SendMessage(t,0x130B,IntPtr.Zero,IntPtr.Zero)==(IntPtr)1; }
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint f, IntPtr n);
+  // Same as dropping the file on the window. (Since v8.9.9.1 Notepad++ only accepts WM_COPYDATA from another Notepad++.)
+  public static void Open(IntPtr w, string file) { var b = new byte[20 + (file.Length+2)*2]; b[0]=20; b[16]=1; Encoding.Unicode.GetBytes(file,0,file.Length,b,20); IntPtr h = GlobalAlloc(0x40,(IntPtr)b.Length); Marshal.Copy(b,0,h,b.Length); PostMessage(w,0x233,h,IntPtr.Zero); }
 }
 '@
 $script:bad = 0
@@ -62,7 +83,7 @@ function Close-Npp($p) { [void][U]::PostMessage((Window $p), 0x10, 0, 0); if (-n
 function Kill-Npp($p) { Stop-Process -Id $p.Id -Force; [void]$p.WaitForExit(5000) }
 function Blank($f) { [IO.File]::WriteAllBytes($f, [byte[]]::new([Math]::Max(1, (Get-Item -LiteralPath $f).Length))) }
 
-if ($Part -ne 2) {
+if ($Part -in 0, 1) {
 "baseline: Notepad++ without the plugin"
 $d = New-Copy 'plain' $false; $p = Start-Npp $d; $w = Window $p; Start-Sleep 1
 [U]::Open($w, "$d\b.txt"); Start-Sleep 4; Kill-Npp $p
@@ -114,7 +135,7 @@ $p = Start-Npp $d; $w = Window $p; [void](Status-Like $w 'Protected*'); $n = Tab
 Check 'closing all tabs is recorded' ($n -eq 2 -and (Wait-For { (Tabs $d) -eq 0 } 6)) "before=$n after=$(Tabs $d)"; [void](Wait-For { Copies $d 1 | Where-Object { (Get-Content "$($_.FullName)\info.txt" -Raw) -like 'tabs=0*' } } 6)
 Close-Npp $p; $p = Start-Npp $d; $w = Window $p; [void](Status-Like $w 'Protected*'); Check 'no false alarm afterwards' (-not (Dialog $p 1)) ''; Close-Npp $p
 }
-if ($Part -ne 1) {
+if ($Part -in 0, 2) {
 "folders and limit from the JSON file"
 $tick = [string][char]0x2713; $cross = [string][char]0x2717
 $d = New-Copy 'json'; $json = "$d\plugins\Config\SessionGuard.json"
@@ -158,5 +179,30 @@ foreach ($c in @('dark', 'yes', 'good'), @('dark', 'yes', 'bad'), @('light', 'no
   Check "$name text is $(if ($c[2] -eq 'good') { 'green' } else { 'salmon' })" ($n[$c[2]] -gt @{ good = 45; bad = 150 }[$c[2]] -and $n[$c[2]] -gt 4 * $n[$other]) "green=$($n.good) salmon=$($n.bad)"; "  INFO  green=$($n.good) salmon=$($n.bad)"
   Close-Npp $p
 }
+}
+if ($Part -in 0, 3) {
+"tab changes that Notepad++ does not announce (the timer is at 5 minutes, so it cannot be what saves them)"
+$d = New-Copy 'tabs'; $new = [version](Get-Item "$d\notepad++.exe").VersionInfo.FileVersion
+(Get-Content "$d\session.xml" -Raw) -replace 'filename="new 1" backupFilePath="[^"]*"', "filename=`"$d\b.txt`" backupFilePath=`"`"" | Set-Content "$d\session.xml"
+function Sig { $x = [string](Get-Content "$d\session.xml" -Raw); if ($x -match '</NotepadPlus>') { [regex]::Matches($x, '(?<=[\\"])[^\\"]+(?=" backupFilePath)|(tabColourId|tabPinned)="[^"]*"').Value -join ' ' } }
+$p = Start-Npp $d; $w = Window $p; [void](Status-Like $w 'Protected ??:*'); Start-Sleep 2
+function Saved($name, [scriptblock]$do) {
+  $was = Sig; & $do; $t = [Diagnostics.Stopwatch]::StartNew(); $now = Wait-For { $n = Sig; if ($n -and $n -ne $was) { $n } } 6
+  Check "$name is saved in seconds" $now "still: $was"; if ($now) { "  INFO  {0:n1} s: {1}" -f $t.Elapsed.TotalSeconds, $now }; Start-Sleep 2 }
+Saved 'moving a tab forward or back' { Click $w 44099; Click $w 44098 }
+Saved 'dragging a tab' { $script:moved = $false; foreach ($i in 1..5) { if ([U]::DragTab($w)) { $script:moved = $true; break }; Start-Sleep -Milliseconds 200 } }
+Check 'the simulated drag moved the tab' $script:moved ''
+if ($new -ge '8.7') { Saved 'moving a tab to the start' { Click $w 10005 }; Saved 'moving a tab to the end' { Click $w 10006 } }
+if ($new -ge '8.6') { Saved 'colouring a tab' { Click $w 44112 } }
+if ($new -ge '8.8') { Saved 'pinning a tab' { Click $w 44048 } }
+Click $w 41001; Start-Sleep -Milliseconds 700
+foreach ($c in 'typed'.ToCharArray()) { [void][U]::PostMessage([U]::Child($w, 'Scintilla'), 0x102, [int]$c, 1) }
+Check 'text typed in a new tab is copied' (Wait-For { Get-ChildItem "$d\copies1\*\notes\*" -File -ErrorAction SilentlyContinue | Where-Object { [string](Get-Content -LiteralPath $_.FullName -Raw) -like '*typed*' } } 20) ''
+
+"About"
+$v = (Get-Item $Dll).VersionInfo.FileVersion; $id = [U]::Command($w, 'About')
+Check 'the menu shows the version' ($id -and [U]::Command($w, "About (version $v)") -eq $id) "file version $v"
+if ($id) { Click $w $id; $g = Dialog $p; $t = if ($g) { [U]::Text($g) }; Check 'About shows the version and the project page' ($t -like "*XW SessionGuard $v (*https://github.com/yonixw/npp-session-guard*") $t; "  INFO  $t"; if ($g) { Click $g 7 } }
+Start-Sleep 1; Kill-Npp $p
 }
 if ($script:bad) { "RESULT: $($script:bad) FAILED"; exit 1 } else { 'RESULT: all passed' }

@@ -23,6 +23,7 @@ constexpr ULONGLONG SETTLE_MS = 1500;          // wait for a burst of tab change
 constexpr int RESTORE_SLOTS = 20, FOLDER_SLOTS = 100;   // menu entries; the number of folders itself has no limit
 constexpr UINT WM_JOBDONE = WM_APP + 1;
 const wchar_t* TITLE = L"XW SessionGuard";
+#define PROJECT_URL L"https://github.com/yonixw/npp-session-guard"
 
 struct Root { wstring dir; bool ok = false; bool tried = false; };
 struct Note { wstring name; ULONGLONG size; FILETIME time; };
@@ -400,6 +401,10 @@ void saveTabList() {
     FILETIME after = writeTime(settingsDir + L"\\session.xml");
     sessionOff = CompareFileTime(&before, &after) == 0;
 }
+void tabsMayHaveChanged() {
+    tabsChanged = true;
+    changeAt = GetTickCount64() + SETTLE_MS;
+}
 void backupNow() {
     if (!ready || passive || busy || shuttingDown) return;
     saveTabList();
@@ -516,7 +521,13 @@ void chooseFolder() {                           // from the Plugins menu: the sa
 }
 void editSettings() { SendMessageW(npp.npp, NPPM_DOOPEN, 0, LPARAM(jsonPath.c_str())); }
 
-FuncItem items[] = {{L"Back up now", backupNow, 0, false, nullptr}, {L"Open a backup folder...", chooseFolder, 0, false, nullptr}, {L"Settings", editSettings, 0, false, nullptr}};
+void about() {
+    if (ask(L"XW SessionGuard " VERSION L" (" + std::to_wstring(sizeof(void*) * 8) + L"-bit)\n\n" PROJECT_URL L"\n\nOpen this page?", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+        ShellExecuteW(npp.npp, L"open", PROJECT_URL, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+FuncItem items[] = {{L"Back up now", backupNow, 0, false, nullptr}, {L"Open a backup folder...", chooseFolder, 0, false, nullptr}, {L"Settings", editSettings, 0, false, nullptr},
+                    {L"About (version " VERSION L")", about, 0, false, nullptr}};
 
 void fillMenu() {
     while (GetMenuItemCount(barMenu) > 0) DeleteMenu(barMenu, 0, MF_BYPOSITION);
@@ -532,7 +543,7 @@ void fillMenu() {
     AppendMenuW(barMenu, MF_STRING | (passive ? MF_GRAYED : 0), items[0].cmdID, items[0].name);
     AppendMenuW(barMenu, MF_POPUP | (shown.empty() || passive || !commandBase ? MF_GRAYED : 0), UINT_PTR(restoreMenu), L"Restore an earlier copy");
     AppendMenuW(barMenu, MF_POPUP | (roots.empty() || !commandBase ? MF_GRAYED : 0), UINT_PTR(folderMenu()), L"Open a backup folder");
-    AppendMenuW(barMenu, MF_STRING, items[2].cmdID, items[2].name);
+    for (int i : {2, 3}) AppendMenuW(barMenu, MF_STRING, items[i].cmdID, items[i].name);
 }
 
 // ---------- settings (SessionGuard.json) ----------
@@ -749,6 +760,15 @@ LRESULT CALLBACK nppProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_
         if (i < RESTORE_SLOTS) restoreChosen(i); else openFolder(i - RESTORE_SLOTS);
         return 0;
     }
+    // Tab changes that Notepad++ does not tell plugins about: colour, move to start or end, drag and pin.
+    if (m == WM_COMMAND) {
+        UINT c = LOWORD(w);
+        if ((c >= IDM_VIEW_TAB_COLOUR_NONE && c <= IDM_VIEW_TAB_COLOUR_5) || c == IDM_VIEW_GOTO_START || c == IDM_VIEW_GOTO_END) tabsMayHaveChanged();
+    }
+    if (m == WM_NOTIFY && l) {
+        UINT c = reinterpret_cast<const NMHDR*>(l)->code;
+        if (c == NPP_TABDROPPED || c == NPP_TABDROPPEDOUTSIDE || c == NPP_TABPINNED) tabsMayHaveChanged();
+    }
     if (m == WM_DESTROY) {
         lastChance();
         RemoveWindowSubclass(h, nppProc, id);
@@ -780,12 +800,12 @@ __declspec(dllexport) FuncItem* __cdecl getFuncsArray(int* n) { *n = int(sizeof 
 __declspec(dllexport) BOOL __cdecl isUnicode() { return TRUE; }
 __declspec(dllexport) LRESULT __cdecl messageProc(UINT, WPARAM, LPARAM) { return TRUE; }
 __declspec(dllexport) void __cdecl beNotified(SCNotification* n) {
+    if (n->nmhdr.code == NPPN_DOCORDERCHANGED) tabsMayHaveChanged();   // hwndFrom is not the window in this one
     if (n->nmhdr.hwndFrom != npp.npp) return;
     switch (n->nmhdr.code) {
         case NPPN_READY: onReady(); break;
         case NPPN_FILEOPENED: case NPPN_FILECLOSED: case NPPN_FILESAVED: case NPPN_FILERENAMED:
-            tabsChanged = true;
-            changeAt = GetTickCount64() + SETTLE_MS;
+            tabsMayHaveChanged();
             break;
         case NPPN_BEFORESHUTDOWN: shuttingDown = true; break;      // tabs are about to close: that is not a change to save
         case NPPN_CANCELSHUTDOWN: shuttingDown = false; pending.active = false; break;
