@@ -1,18 +1,19 @@
-# Session Guard for Notepad++
+# XW SessionGuard for Notepad++
 
 Keeps your open tabs, unsaved notes and settings safe if the PC crashes.
 
 ## Install
 
-You need `SessionGuard.dll` in the version that matches your Notepad++. In Notepad++, `? > Debug Info` says
-32-bit or 64-bit; use `x86` for 32-bit and `x64` for 64-bit. See [Build](#build) for how to make it.
+Download the zip from [Releases](https://github.com/yonixw/npp-session-guard/releases/latest) that matches your
+Notepad++, and unzip it. In Notepad++, `? > Debug Info` says 32-bit or 64-bit; use `x86` for 32-bit and `x64` for 64-bit.
+Or [build it yourself](#build).
 
 1. Close Notepad++.
 2. Copy the `SessionGuard` folder into the `plugins` folder beside `notepad++.exe`. In PowerShell, with your own paths
    (Windows asks for admin rights, because Notepad++ is normally in Program Files):
 
    ```powershell
-   Start-Process robocopy -Verb RunAs -ArgumentList '"C:\path\to\dist\x64\SessionGuard" "C:\Program Files\Notepad++\plugins\SessionGuard" SessionGuard.dll'
+   Start-Process robocopy -Verb RunAs -ArgumentList '"C:\path\to\unzipped\SessionGuard" "C:\Program Files\Notepad++\plugins\SessionGuard" SessionGuard.dll'
    ```
 
    32-bit Notepad++ is usually in `C:\Program Files (x86)\Notepad++`.

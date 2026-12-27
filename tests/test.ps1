@@ -23,10 +23,11 @@ public class U {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f);
   public static string Text(IntPtr d) { var r = new StringBuilder(); var t = new StringBuilder(900); GetWindowText(d,t,900); r.Append(t+": "); EnumChildWindows(d,(h,l)=>{ GetWindowText(h,t,900); r.Append(t+" "); return true; }, IntPtr.Zero); return r.ToString(); }
-  public static string Status(IntPtr w) { IntPtr m = GetMenu(w); int n = GetMenuItemCount(m); for (int i=n-1;i>=0;i--) { var s = new StringBuilder(300); GetMenuString(m,(uint)i,s,300,0x400); if (s.ToString().ToLower().Contains("protect") || s.ToString().Contains("Session Guard")) return s.ToString(); } return ""; }
+  public static string Status(IntPtr w) { IntPtr m = GetMenu(w); int n = GetMenuItemCount(m); for (int i=n-1;i>=0;i--) { var s = new StringBuilder(300); GetMenuString(m,(uint)i,s,300,0x400); if (s.ToString().ToLower().Contains("protect") || s.ToString().Contains("XW SessionGuard")) return s.ToString(); } return ""; }
   [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr h, int i);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   static string Str(IntPtr m, int i) { var s = new StringBuilder(500); GetMenuString(m,(uint)i,s,500,0x400); return s.ToString(); }
+  public static bool HasPlugin(IntPtr w, string name) { IntPtr bar = GetMenu(w); for (int i=0;i<GetMenuItemCount(bar);i++) { IntPtr m = GetSubMenu(bar,i); for (int k=0;m!=IntPtr.Zero && k<GetMenuItemCount(m);k++) if (Str(m,k)==name) return true; } return false; }
   public static string[] FolderMenu(IntPtr w) { var r = new List<string>(); IntPtr bar = GetMenu(w); for (int i=0;i<GetMenuItemCount(bar);i++) { if (!Str(bar,i).ToLower().Contains("protect")) continue; IntPtr m = GetSubMenu(bar,i); SendMessage(w,0x117,m,IntPtr.Zero); for (int k=0;k<GetMenuItemCount(m);k++) if (Str(m,k)=="Open a backup folder") { IntPtr f = GetSubMenu(m,k); for (int j=0;j<GetMenuItemCount(f);j++) r.Add(Str(f,j)); } } return r.ToArray(); }
   public static void Open(IntPtr w, string file) { string q="\""+file+"\""; var c = new CDS{ d=(IntPtr)2, n=(q.Length+1)*2, p=Marshal.StringToHGlobalUni(q) }; IntPtr r; SendMessageTimeout(w,0x4A,IntPtr.Zero,ref c,2,5000,out r); Marshal.FreeHGlobal(c.p); }
 }
@@ -70,6 +71,7 @@ $d = New-Copy 'plain' $false; $p = Start-Npp $d; $w = Window $p; Start-Sleep 1
 "with the plugin"
 $d = New-Copy 'guard'; $p = Start-Npp $d; $w = Window $p
 $s = Status-Like $w 'Protected*'; Check 'status shows Protected with both folders' ($s -and ($s.ToCharArray() -eq [char]0x2713).Count -eq 2) ([U]::Status($w))
+Check 'listed in the Plugins menu as XW SessionGuard' ([U]::HasPlugin($w, 'XW SessionGuard')) ''
 Check 'copies made in both folders' ((Copies $d 1).Count -ge 1 -and (Copies $d 2).Count -ge 1) "$((Copies $d 1).Count)/$((Copies $d 2).Count)"
 [U]::Open($w, "$d\b.txt")
 Check 'opening a file updates the tab list within seconds' (Wait-For { (Tabs $d) -eq 3 } 6) "tabs=$(Tabs $d)"

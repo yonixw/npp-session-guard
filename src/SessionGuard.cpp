@@ -1,4 +1,4 @@
-// Session Guard: keeps Notepad++'s open tabs, unsaved notes and settings safe if the PC crashes.
+// XW SessionGuard: keeps Notepad++'s open tabs, unsaved notes and settings safe if the PC crashes.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // 1. Whenever Notepad++ writes session.xml or config.xml, ask Windows to put it on the disk now.
@@ -22,7 +22,7 @@ constexpr UINT TICK_MS = 1000;
 constexpr ULONGLONG SETTLE_MS = 1500;          // wait for a burst of tab changes to finish
 constexpr int RESTORE_SLOTS = 20, FOLDER_SLOTS = 100;   // menu entries; the number of folders itself has no limit
 constexpr UINT WM_JOBDONE = WM_APP + 1;
-const wchar_t* TITLE = L"Session Guard";
+const wchar_t* TITLE = L"XW SessionGuard";
 
 struct Root { wstring dir; bool ok = false; bool tried = false; };
 struct Note { wstring name; ULONGLONG size; FILETIME time; };
@@ -234,8 +234,8 @@ bool saveCopy(const Job& j, const wstring& root) {
         return true;
     }
     if (GetFileAttributesW((root + L"\\README.txt").c_str()) == INVALID_FILE_ATTRIBUTES)
-        writeDurable(root + L"\\README.txt", "Copies of Notepad++ tabs, unsaved notes and settings, made by the Session Guard plugin.\r\n"
-                                             "In Notepad++, use the Session Guard menu to restore one. The \"notes\" folders hold unsaved text.\r\n");
+        writeDurable(root + L"\\README.txt", "Copies of Notepad++ tabs, unsaved notes and settings, made by the XW SessionGuard plugin.\r\n"
+                                             "In Notepad++, use the XW SessionGuard menu to restore one. The \"notes\" folders hold unsaved text.\r\n");
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t name[32];
@@ -302,7 +302,7 @@ wstring statusText() {
     }
     if (jsonBad || roots.empty()) {
         mood = Mood::bad;
-        return jsonBad ? L"\u26A0 Session Guard settings have a mistake" : L"\u26A0 NOT PROTECTED \u00B7 no backup folders set";
+        return jsonBad ? L"\u26A0 XW SessionGuard settings have a mistake" : L"\u26A0 NOT PROTECTED \u00B7 no backup folders set";
     }
     if (tried || sessionOff) mood = good == tried && !sessionOff ? Mood::good : Mood::bad;
     if (sessionOff) return L"\u26A0 NOT PROTECTED \u00B7 Notepad++ is not saving tabs";
